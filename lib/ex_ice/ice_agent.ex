@@ -409,17 +409,29 @@ defmodule ExICE.ICEAgent do
 
   @impl true
   def handle_cast({:add_remote_candidate, remote_cand}, state) do
-    task =
-      Task.async(fn ->
+    # A plain spawn_monitor, not Task.async. On OTP 28 (28.4.1 and 28.5.0.10, with and
+    # without the JIT, aarch64) beam crashed with SIGSEGV, or hung with a scheduler
+    # spinning in msgq_pass_recv_markers, within 1 to 27 peer connections. Every core
+    # dump had an ICE agent in this remote-candidate path with its receive-marker
+    # bookkeeping corrupt. With this change: none in about 290 connections. The exact
+    # trigger is not established (Task.async reserves a receive marker that this agent
+    # never uses). The reply still arrives before the :DOWN, which clears the ref.
+    owner = self()
+
+    {_pid, ref} =
+      spawn_monitor(fn ->
         Logger.debug("Unmarshalling remote candidate: #{remote_cand}")
 
-        case ExICE.Priv.ICEAgent.unmarshal_remote_candidate(remote_cand) do
-          {:ok, cand} -> {:unmarshal_task, {:ok, cand, remote_cand}}
-          {:error, reason} -> {:unmarshal_task, {:error, reason, remote_cand}}
-        end
+        result =
+          case ExICE.Priv.ICEAgent.unmarshal_remote_candidate(remote_cand) do
+            {:ok, cand} -> {:unmarshal_task, {:ok, cand, remote_cand}}
+            {:error, reason} -> {:unmarshal_task, {:error, reason, remote_cand}}
+          end
+
+        send(owner, {self(), result})
       end)
 
-    pending_remote_cands = MapSet.put(state.pending_remote_cands, task.ref)
+    pending_remote_cands = MapSet.put(state.pending_remote_cands, ref)
     state = %{state | pending_remote_cands: pending_remote_cands}
     {:noreply, state}
   end
